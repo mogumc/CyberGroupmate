@@ -44,7 +44,8 @@ import {
 import { resolveBackfillConfig } from "../adapter/backfill.js";
 import { extractAnimatedStickerFrames } from "../core/vision-processor.js";
 import { CACHE_CATEGORY_KEYS, type CacheCategoryKey } from "../core/media-downloader.js";
-import type { MainAgentGlobalState, SchedulerEvent, SessionDigestEntry } from "../subagent/types.js";
+import type { RecentMessageEntry } from "../memory-v2/types.js";
+import type { AttentionRecentMessage, MainAgentGlobalState, SchedulerEvent, SessionDigestEntry } from "../subagent/types.js";
 import { createCronApi, createReminderApi } from "../meta-sandbox/meta-api/scheduler.js";
 import { createTodoApi } from "../meta-sandbox/meta-api/todo.js";
 
@@ -452,6 +453,21 @@ function requiredString(value: unknown, fieldName: string): string {
     return text;
 }
 
+export function toReleasedRecentMessage(message: RecentMessageEntry): AttentionRecentMessage {
+    return {
+        messageId: message.messageId,
+        userId: message.userId,
+        displayName: message.displayName,
+        text: message.text,
+        timestamp: message.timestamp,
+        replyToMessageId: message.replyToMessageId,
+        threadId: message.threadId,
+        rootId: message.rootId,
+        mediaType: message.mediaType,
+        mediaInfo: message.mediaInfo,
+    };
+}
+
 export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Router {
     const router = Router();
 
@@ -649,16 +665,7 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
                 const sub = deps.subagentManager.getOrCreate(chatId);
                 const queueEntry = sub.buildQueueEntry("DIRECT_ADDRESS");
                 queueEntry.newMessageCount = history.length;
-                queueEntry.recentMessages = history.map((message) => ({
-                    messageId: message.messageId,
-                    userId: message.userId,
-                    displayName: message.displayName,
-                    text: message.text,
-                    timestamp: message.timestamp,
-                    replyToMessageId: message.replyToMessageId,
-                    mediaType: message.mediaType,
-                    mediaInfo: message.mediaInfo,
-                }));
+                queueEntry.recentMessages = history.map(toReleasedRecentMessage);
                 queueEntry.directAddressMessageIds = history.map((message) => message.messageId);
                 queueEntry.directAddressUserIds = [...new Set(history.map((message) => message.userId).filter(Boolean))];
 
@@ -1151,17 +1158,18 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
     });
 
     // ─── Memory: User / Group ───
-    router.get("/memory/user/:userId", async (req, res) => {
+    router.get("/memory/user/:userId", (req, res) => {
         try {
             const userId = req.params.userId;
             const chatId = qs(req.query.chatId) || undefined;
             const identity = deps.memory.getPersonIdentity(userId);
-            let profiles: unknown[] = [];
-            if (chatId) {
-                profiles = deps.memory.getProfilesForChat(chatId).filter((p: any) => p.userId === userId);
-            }
-            const facts = await deps.memory.recall(userId, { maxResults: 20 });
-            res.json({ identity, profiles, facts });
+            const globalProfile = deps.memory.getPersonProfile(userId);
+            const profiles = chatId
+                ? deps.memory.getProfilesForChat(chatId).filter((p: any) => p.userId === userId)
+                : deps.memory.getProfilesForUser(userId);
+            // 按 subject 索引精确查用户事实，避免拿 userId 触发全库 topics_vec 语义 KNN
+            const facts = deps.memory.listCoreFacts({ subject: userId, limit: 20 }).items;
+            res.json({ identity, globalProfile, profiles, facts });
         } catch (err) {
             res.status(500).json({ error: String(err) });
         }
